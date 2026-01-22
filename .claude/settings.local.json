@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__docs-langchain__SearchDocsByLangChain",
+      "WebFetch(domain:www.openpolicyagent.org)"
+    ]
+  }
+}

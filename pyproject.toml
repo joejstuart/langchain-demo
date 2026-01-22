@@ -1,0 +1,11 @@
+[project]
+name = "langchain-demo"
+version = "0.1.0"
+description = "LangChain demos using Ollama"
+requires-python = ">=3.11"
+dependencies = [
+    "langchain>=1.0.0",
+    "langchain-ollama>=0.3.0",
+    "langgraph>=0.3.0",
+    "trafilatura>=2.0.0",
+]
