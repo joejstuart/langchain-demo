@@ -13,15 +13,18 @@ Features:
 - Step-by-step instruction processing with maintained context
 """
 
+import logging
 import re
 import subprocess
 import sys
+import time
 import uuid
+from datetime import datetime
 from io import StringIO
 from pathlib import Path
 from typing import Annotated
 
-from langchain.agents import create_agent
+from langchain.agents import create_agent, AgentState
 from langchain.agents.middleware import (
     SummarizationMiddleware,
     dynamic_prompt,
@@ -33,6 +36,47 @@ from langchain_core.tools import InjectedToolCallId
 from langchain_ollama import ChatOllama
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
+
+
+# =============================================================================
+# CUSTOM STATE SCHEMA
+# =============================================================================
+
+
+class CustomAgentState(AgentState):
+    """Extended agent state to track tool usage across instructions."""
+    files_written: list[str] = []
+    files_read: list[str] = []
+    bash_commands: list[dict] = []
+    python_executions: list[dict] = []
+
+
+# =============================================================================
+# LOGGING SETUP
+# =============================================================================
+
+LOG_FILE = "agent_debug.log"
+
+# Create logger
+logger = logging.getLogger("agent")
+logger.setLevel(logging.DEBUG)
+
+# File handler - detailed logs
+file_handler = logging.FileHandler(LOG_FILE, mode="w")
+file_handler.setLevel(logging.DEBUG)
+file_handler.setFormatter(logging.Formatter(
+    "%(asctime)s | %(levelname)-8s | %(message)s",
+    datefmt="%H:%M:%S"
+))
+logger.addHandler(file_handler)
+
+# Console handler - minimal logs
+console_handler = logging.StreamHandler()
+console_handler.setLevel(logging.INFO)
+console_handler.setFormatter(logging.Formatter("  [LOG] %(message)s"))
+logger.addHandler(console_handler)
+
+logger.info(f"Logging to {LOG_FILE}")
 
 MODEL_NAME = "glm-4.7-flash"
 
@@ -80,6 +124,8 @@ def run_python(
         The stdout output from executing the code, or an error message
         if the code raised an exception.
     """
+    logger.debug(f"TOOL run_python called, code length: {len(code)}")
+    start_time = time.time()
     print(f"  [Tool] Running Python code...")
     old_stdout = sys.stdout
     sys.stdout = captured_output = StringIO()
@@ -93,6 +139,9 @@ def run_python(
         success = False
     finally:
         sys.stdout = old_stdout
+
+    elapsed = time.time() - start_time
+    logger.debug(f"TOOL run_python completed in {elapsed:.2f}s, success={success}")
 
     print(f"  [Result]")
     _print_result(f"    {result}")
@@ -135,6 +184,8 @@ def run_bash(
         The combined stdout and stderr output, or an error message
         if the command timed out or failed to execute.
     """
+    logger.debug(f"TOOL run_bash called: {command}")
+    start_time = time.time()
     print(f"  [Tool] Running bash: {command}")
     try:
         proc = subprocess.run(
@@ -153,6 +204,9 @@ def run_bash(
     except Exception as e:
         result = f"Error: {type(e).__name__}: {e}"
         success = False
+
+    elapsed = time.time() - start_time
+    logger.debug(f"TOOL run_bash completed in {elapsed:.2f}s, success={success}, output_len={len(result)}")
 
     print(f"  [Result]")
     _print_result("\n".join(f"    {line}" for line in result.split("\n")))
@@ -191,6 +245,8 @@ def read_file(
         The complete contents of the file as a string, or an error message
         if the file doesn't exist or can't be read.
     """
+    logger.debug(f"TOOL read_file called: {file_path}")
+    start_time = time.time()
     print(f"  [Tool] Reading file: {file_path}")
     try:
         path = Path(file_path)
@@ -204,6 +260,8 @@ def read_file(
         result = f"Error: {type(e).__name__}: {e}"
         success = False
 
+    elapsed = time.time() - start_time
+    logger.debug(f"TOOL read_file completed in {elapsed:.2f}s, success={success}, size={len(result)} chars")
     print(f"  [Result] ({len(result)} chars)")
 
     # Track file read in state
@@ -247,8 +305,12 @@ def write_file(
         A confirmation message with the number of characters written,
         or an error message if the write failed.
     """
+    logger.debug(f"TOOL write_file called: {file_path}, content_len={len(content)}")
+    start_time = time.time()
+
     # Skip duplicate writes
     if _file_write_cache.get(file_path) == content:
+        logger.debug(f"TOOL write_file skipped duplicate: {file_path}")
         print(f"  [Tool] Skipping duplicate write: {file_path}")
         result = f"File {file_path} already has this content (skipped)"
         return Command(
@@ -272,6 +334,8 @@ def write_file(
         result = f"Error: {type(e).__name__}: {e}"
         success = False
 
+    elapsed = time.time() - start_time
+    logger.debug(f"TOOL write_file completed in {elapsed:.2f}s, success={success}")
     print(f"  [Result] {result}")
 
     # Track file write in state
@@ -297,6 +361,7 @@ def adaptive_system_prompt(request: ModelRequest) -> str:
     """Generate system prompt based on conversation state."""
     message_count = len(request.messages)
     state = request.state
+    logger.debug(f"MIDDLEWARE adaptive_system_prompt called, messages={message_count}")
 
     # Base prompt - emphasize completing the FULL task
     base = (
@@ -407,6 +472,42 @@ def parse_instructions(content: str) -> list[str]:
 
 
 # =============================================================================
+# TEMPLATE SUBSTITUTION
+# =============================================================================
+
+
+def substitute_placeholders(instruction: str, state: dict) -> str:
+    """Replace placeholders in instruction with values from state.
+
+    Supported placeholders:
+    - <RULE> or <LAST_RULE> - the last .rego file written
+    - <LAST_FILE> - the last file written (any type)
+    - <FILES_WRITTEN> - comma-separated list of all files written
+    - <LAST_TEST> - the last _test.rego file written
+    """
+    files_written = state.get("files_written", [])
+    logger.debug(f"substitute_placeholders: files_written={files_written}")
+
+    # Find specific file types
+    rego_files = [f for f in files_written if f.endswith(".rego") and not f.endswith("_test.rego")]
+    test_files = [f for f in files_written if f.endswith("_test.rego")]
+
+    substitutions = {
+        "<RULE>": rego_files[-1] if rego_files else "<no rule file found>",
+        "<LAST_RULE>": rego_files[-1] if rego_files else "<no rule file found>",
+        "<LAST_FILE>": files_written[-1] if files_written else "<no file found>",
+        "<FILES_WRITTEN>": ", ".join(files_written) if files_written else "<no files>",
+        "<LAST_TEST>": test_files[-1] if test_files else "<no test file found>",
+    }
+
+    result = instruction
+    for placeholder, value in substitutions.items():
+        result = result.replace(placeholder, value)
+
+    return result
+
+
+# =============================================================================
 # MAIN
 # =============================================================================
 
@@ -439,8 +540,10 @@ def main():
     print(f"Found {len(instructions)} instruction(s)")
 
     print(f"\nInitializing agent with model: {MODEL_NAME}")
+    logger.info(f"Initializing ChatOllama with model={MODEL_NAME}")
     # Use recommended parameters for tool-calling from Z.ai docs
     llm = ChatOllama(model=MODEL_NAME, temperature=0.7, top_p=1.0)
+    logger.info("ChatOllama initialized")
 
     # Create checkpointer for persisting state across instructions
     checkpointer = MemorySaver()
@@ -449,6 +552,7 @@ def main():
     agent = create_agent(
         model=llm,
         tools=[run_python, run_bash, read_file, write_file],
+        state_schema=CustomAgentState,  # Custom state for tracking across steps
         middleware=[
             # Dynamic system prompt based on state
             adaptive_system_prompt,
@@ -461,6 +565,7 @@ def main():
         ],
         checkpointer=checkpointer,
     )
+    logger.info("Agent created with middleware and checkpointer")
 
     # Use a unique thread_id for this session
     thread_id = str(uuid.uuid4())
@@ -476,14 +581,42 @@ def main():
     # Process each instruction one at a time
     result = None
     for i, instruction in enumerate(instructions, 1):
-        print(f"\n{'─' * 60}")
-        print(f"STEP {i}/{len(instructions)}: {instruction[:60]}{'...' if len(instruction) > 60 else ''}")
-        print("─" * 60)
+        # Get current state for placeholder substitution
+        try:
+            snapshot = agent.get_state(config)
+            current_state = snapshot.values if snapshot else {}
+            logger.debug(f"Step {i} - State retrieved: {list(current_state.keys())}")
+            logger.debug(f"Step {i} - files_written: {current_state.get('files_written', [])}")
+        except Exception as e:
+            logger.warning(f"Step {i} - Failed to get state: {e}")
+            current_state = {}
+
+        # Substitute placeholders like <RULE> with actual values from state
+        processed_instruction = substitute_placeholders(instruction, current_state)
+
+        # Show if substitution happened
+        if processed_instruction != instruction:
+            print(f"\n{'─' * 60}")
+            print(f"STEP {i}/{len(instructions)}: (with substitutions)")
+            print(f"  {processed_instruction[:80]}{'...' if len(processed_instruction) > 80 else ''}")
+            print("─" * 60)
+        else:
+            print(f"\n{'─' * 60}")
+            print(f"STEP {i}/{len(instructions)}: {instruction[:60]}{'...' if len(instruction) > 60 else ''}")
+            print("─" * 60)
+
+        logger.info(f"INVOKE START - Step {i}/{len(instructions)}")
+        logger.debug(f"Instruction: {processed_instruction[:200]}...")
+        invoke_start = time.time()
 
         result = agent.invoke(
-            {"messages": [{"role": "user", "content": instruction}]},
+            {"messages": [{"role": "user", "content": processed_instruction}]},
             config=config,
         )
+
+        invoke_elapsed = time.time() - invoke_start
+        logger.info(f"INVOKE END - Step {i}/{len(instructions)} completed in {invoke_elapsed:.2f}s")
+        logger.debug(f"Result messages: {len(result.get('messages', []))}")
 
         # Show agent's response for this step (last AI message)
         last_ai_content = None
